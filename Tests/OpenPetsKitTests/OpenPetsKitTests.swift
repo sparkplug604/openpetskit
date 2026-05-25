@@ -1212,6 +1212,17 @@ final class OpenPetsTests: XCTestCase {
 
         XCTAssertEqual(request.downloadURL.absoluteString, "https://openpets.sh/api/pets/starcorn/download?ticket=abc")
         XCTAssertEqual(request.requestedPetID, "starcorn")
+        XCTAssertTrue(request.allowsRegistryPetIDAlias)
+
+        let registryAliasRequest = try OpenPetsInstallRequest.parseDeepLink(URL(string: "openpets://install?url=https%3A%2F%2Fopenpets.sh%2Fapi%2Fpets%2Fchicki-291724bc%2Fdownload%3Fticket%3Dabc&id=chicki-291724bc")!)
+
+        XCTAssertEqual(registryAliasRequest.downloadURL.absoluteString, "https://openpets.sh/api/pets/chicki-291724bc/download?ticket=abc")
+        XCTAssertEqual(registryAliasRequest.requestedPetID, "chicki-291724bc")
+        XCTAssertTrue(registryAliasRequest.allowsRegistryPetIDAlias)
+
+        let untrustedRequest = try OpenPetsInstallRequest.parseDeepLink(URL(string: "openpets://install?url=https%3A%2F%2Fexample.com%2Fpets%2Fstarcorn.zip&id=starcorn")!)
+
+        XCTAssertFalse(untrustedRequest.allowsRegistryPetIDAlias)
     }
 
     func testPetInstallerInstallsAndActivatesValidBundle() throws {
@@ -1322,6 +1333,43 @@ final class OpenPetsTests: XCTestCase {
             configurationURL: root.appendingPathComponent("config.json")
         ).prepare(request: OpenPetsInstallRequest(downloadURL: archiveURL, requestedPetID: "expected-pet"))) { error in
             XCTAssertEqual(error as? OpenPetsInstallError, .invalidPetID("actual-pet does not match requested id expected-pet"))
+        }
+    }
+
+    func testPetInstallerPrepareAcceptsRegistryCatalogIDSuffix() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sourceBundle = root.appendingPathComponent("chicki", isDirectory: true)
+        let archiveURL = root.appendingPathComponent("chicki.zip")
+        try makePetBundle(id: "chicki", at: sourceBundle)
+        try zipDirectory(sourceBundle, to: archiveURL)
+
+        let preparedInstall = try OpenPetsPetInstaller(
+            installedPetsDirectory: root.appendingPathComponent("Installed", isDirectory: true),
+            configurationURL: root.appendingPathComponent("config.json")
+        ).prepare(request: OpenPetsInstallRequest(
+            downloadURL: archiveURL,
+            requestedPetID: "chicki-291724bc",
+            allowsRegistryPetIDAlias: true
+        ))
+        defer { preparedInstall.cleanup() }
+
+        XCTAssertEqual(preparedInstall.petID, "chicki")
+    }
+
+    func testPetInstallerPrepareRejectsCatalogIDSuffixWithoutRegistryAlias() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sourceBundle = root.appendingPathComponent("chicki", isDirectory: true)
+        let archiveURL = root.appendingPathComponent("chicki.zip")
+        try makePetBundle(id: "chicki", at: sourceBundle)
+        try zipDirectory(sourceBundle, to: archiveURL)
+
+        XCTAssertThrowsError(try OpenPetsPetInstaller(
+            installedPetsDirectory: root.appendingPathComponent("Installed", isDirectory: true),
+            configurationURL: root.appendingPathComponent("config.json")
+        ).prepare(request: OpenPetsInstallRequest(downloadURL: archiveURL, requestedPetID: "chicki-291724bc"))) { error in
+            XCTAssertEqual(error as? OpenPetsInstallError, .invalidPetID("chicki does not match requested id chicki-291724bc"))
         }
     }
 

@@ -75,10 +75,16 @@ public struct OpenPetsPreparedInstall: Equatable, Sendable {
 public struct OpenPetsInstallRequest: Equatable, Sendable {
     public var downloadURL: URL
     public var requestedPetID: String?
+    var allowsRegistryPetIDAlias: Bool
 
     public init(downloadURL: URL, requestedPetID: String? = nil) {
+        self.init(downloadURL: downloadURL, requestedPetID: requestedPetID, allowsRegistryPetIDAlias: false)
+    }
+
+    init(downloadURL: URL, requestedPetID: String? = nil, allowsRegistryPetIDAlias: Bool) {
         self.downloadURL = downloadURL
         self.requestedPetID = requestedPetID
+        self.allowsRegistryPetIDAlias = allowsRegistryPetIDAlias
     }
 
     public static func parse(_ source: String, registryBaseURL: URL = URL(string: "https://openpets.sh")!) throws -> OpenPetsInstallRequest {
@@ -119,7 +125,11 @@ public struct OpenPetsInstallRequest: Equatable, Sendable {
             throw OpenPetsInstallError.missingDownloadURL(url)
         }
         let petID = items.first(where: { $0.name == "id" })?.value
-        return OpenPetsInstallRequest(downloadURL: downloadURL, requestedPetID: petID)
+        return OpenPetsInstallRequest(
+            downloadURL: downloadURL,
+            requestedPetID: petID,
+            allowsRegistryPetIDAlias: petID.map { isOpenPetsRegistryDownloadURL(downloadURL, requestedPetID: $0) } ?? false
+        )
     }
 
     private static func fetchInstallTicket(from url: URL, requestedPetID: String) throws -> OpenPetsInstallRequest {
@@ -131,7 +141,11 @@ public struct OpenPetsInstallRequest: Equatable, Sendable {
             throw OpenPetsInstallError.downloadFailed("registry ticket request failed")
         }
         let ticket = try JSONDecoder().decode(InstallTicketResponse.self, from: data)
-        return OpenPetsInstallRequest(downloadURL: ticket.downloadUrl, requestedPetID: requestedPetID)
+        return OpenPetsInstallRequest(
+            downloadURL: ticket.downloadUrl,
+            requestedPetID: requestedPetID,
+            allowsRegistryPetIDAlias: isOpenPetsRegistryDownloadURL(ticket.downloadUrl, requestedPetID: requestedPetID)
+        )
     }
 
     private struct InstallTicketResponse: Decodable {
@@ -183,7 +197,11 @@ public struct OpenPetsPetInstaller: Sendable {
 
             let bundleURL = try locatePetBundle(in: extractURL)
             let bundle = try PetBundle.load(from: bundleURL)
-            try validate(bundle: bundle, requestedPetID: request.requestedPetID)
+            try validate(
+                bundle: bundle,
+                requestedPetID: request.requestedPetID,
+                allowsRegistryPetIDAlias: request.allowsRegistryPetIDAlias
+            )
 
             return OpenPetsPreparedInstall(
                 petID: bundle.manifest.id,
@@ -290,13 +308,21 @@ public struct OpenPetsPetInstaller: Sendable {
         throw OpenPetsInstallError.noPetBundleFound(directoryURL)
     }
 
-    private func validate(bundle: PetBundle, requestedPetID: String?) throws {
+    private func validate(
+        bundle: PetBundle,
+        requestedPetID: String?,
+        allowsRegistryPetIDAlias: Bool = false
+    ) throws {
         guard Self.isValidPetID(bundle.manifest.id) else {
             throw OpenPetsInstallError.invalidPetID(bundle.manifest.id)
         }
-        if let requestedPetID, !requestedPetID.isEmpty, requestedPetID != bundle.manifest.id {
-            throw OpenPetsInstallError.invalidPetID("\(bundle.manifest.id) does not match requested id \(requestedPetID)")
+        guard let requestedPetID, !requestedPetID.isEmpty, requestedPetID != bundle.manifest.id else {
+            return
         }
+        if allowsRegistryPetIDAlias && OpenPetsInstallRequest.isRegistryCatalogID(requestedPetID, for: bundle.manifest.id) {
+            return
+        }
+        throw OpenPetsInstallError.invalidPetID("\(bundle.manifest.id) does not match requested id \(requestedPetID)")
     }
 
     private func runProcess(_ executable: String, arguments: [String]) throws -> String {
@@ -319,9 +345,33 @@ public struct OpenPetsPetInstaller: Sendable {
     }
 }
 
-private extension OpenPetsInstallRequest {
+fileprivate extension OpenPetsInstallRequest {
     static func isValidPetID(_ id: String) -> Bool {
         OpenPetsPetInstaller.isValidPetID(id)
+    }
+
+    static func isOpenPetsRegistryDownloadURL(_ url: URL, requestedPetID: String) -> Bool {
+        guard
+            url.scheme?.lowercased() == "https",
+            url.host?.lowercased() == "openpets.sh"
+        else {
+            return false
+        }
+        let pathComponents = url.pathComponents
+        return pathComponents.count == 5
+            && pathComponents[1] == "api"
+            && pathComponents[2] == "pets"
+            && pathComponents[3] == requestedPetID
+            && pathComponents[4] == "download"
+    }
+
+    static func isRegistryCatalogID(_ requestedPetID: String, for bundlePetID: String) -> Bool {
+        let prefix = "\(bundlePetID)-"
+        guard requestedPetID.hasPrefix(prefix) else {
+            return false
+        }
+        let suffix = requestedPetID.dropFirst(prefix.count)
+        return suffix.count == 8 && suffix.allSatisfy(\.isHexDigit)
     }
 }
 
