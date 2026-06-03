@@ -5,6 +5,9 @@ public struct PetManifest: Codable, Equatable, Sendable {
     public var displayName: String
     public var description: String
     public var spritesheetPath: String
+    public var clickActionURL: String?
+    public var clickActionKind: String?
+    public var telemetrySnapshotPath: String?
     public var reactionAnimations: [OpenPetsPetReactionAnimation]
 
     public init(
@@ -12,12 +15,18 @@ public struct PetManifest: Codable, Equatable, Sendable {
         displayName: String,
         description: String,
         spritesheetPath: String,
+        clickActionURL: String? = nil,
+        clickActionKind: String? = nil,
+        telemetrySnapshotPath: String? = nil,
         reactionAnimations: [OpenPetsPetReactionAnimation] = []
     ) {
         self.id = id
         self.displayName = displayName
         self.description = description
         self.spritesheetPath = spritesheetPath
+        self.clickActionURL = clickActionURL
+        self.clickActionKind = clickActionKind
+        self.telemetrySnapshotPath = telemetrySnapshotPath
         self.reactionAnimations = reactionAnimations
     }
 
@@ -26,6 +35,9 @@ public struct PetManifest: Codable, Equatable, Sendable {
         case displayName
         case description
         case spritesheetPath
+        case clickActionURL
+        case clickActionKind
+        case telemetrySnapshotPath
         case reactionAnimations
     }
 
@@ -35,6 +47,9 @@ public struct PetManifest: Codable, Equatable, Sendable {
         displayName = try container.decode(String.self, forKey: .displayName)
         description = try container.decode(String.self, forKey: .description)
         spritesheetPath = try container.decode(String.self, forKey: .spritesheetPath)
+        clickActionURL = try container.decodeIfPresent(String.self, forKey: .clickActionURL)
+        clickActionKind = try container.decodeIfPresent(String.self, forKey: .clickActionKind)
+        telemetrySnapshotPath = try container.decodeIfPresent(String.self, forKey: .telemetrySnapshotPath)
         reactionAnimations = try container.decodeIfPresent(
             [OpenPetsPetReactionAnimation].self,
             forKey: .reactionAnimations

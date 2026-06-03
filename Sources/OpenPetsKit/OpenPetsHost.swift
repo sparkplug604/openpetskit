@@ -573,6 +573,7 @@ private final class PetHostController {
     private let messageView: PetMessagePanelView
     private let surfacePanel: NSPanel
     private let surfaceView: PetSurfacePanelView
+    private let telemetryPanel: NSPanel
     private let messageAreaHeight: CGFloat
     private let legacyContentSize: CGSize
     private let spriteSize: CGSize
@@ -602,6 +603,7 @@ private final class PetHostController {
     private var surfaceGlobalMouseMonitor: Any?
     private var surfaceLocalMouseMonitor: Any?
     private var hidesSurfacesDuringPetMovement = false
+    private var boxcatTelemetryRequestObserver: NSObjectProtocol?
 
     var petManifest: PetManifest {
         petBundle.manifest
@@ -672,6 +674,12 @@ private final class PetHostController {
             backing: .buffered,
             defer: false
         )
+        telemetryPanel = NSPanel(
+            contentRect: CGRect(origin: .zero, size: CGSize(width: 500, height: 680)),
+            styleMask: [.titled, .closable, .nonactivatingPanel, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
 
         window.backgroundColor = .clear
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -701,7 +709,34 @@ private final class PetHostController {
         surfacePanel.isOpaque = false
         surfacePanel.level = .statusBar
 
+        telemetryPanel.title = "TokenPet Telemetry"
+        telemetryPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        telemetryPanel.hasShadow = true
+        telemetryPanel.ignoresMouseEvents = false
+        telemetryPanel.isMovableByWindowBackground = true
+        telemetryPanel.isReleasedWhenClosed = false
+        telemetryPanel.level = .statusBar
+
         petView.onClick = { [weak self] in
+            if
+                let self,
+                self.petManifest.clickActionKind == "boxcatTelemetryPopup"
+            {
+                self.showBoxcatTelemetryPopup()
+                return
+            }
+            if
+                let self,
+                let rawURL = (
+                    self.petManifest.clickActionURL
+                    ?? ProcessInfo.processInfo.environment["OPENPETS_PET_CLICK_URL"]
+                )?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !rawURL.isEmpty,
+                let url = URL(string: rawURL)
+            {
+                OpenPetsActionURLOpener.open(url)
+                return
+            }
             self?.play(.waving, loop: false, ttlSeconds: nil)
         }
         petView.onDragStart = { [weak self] in
@@ -755,6 +790,15 @@ private final class PetHostController {
                 self?.recoverFromScreenChangeIfNeeded()
             }
         }
+        boxcatTelemetryRequestObserver = NotificationCenter.default.addObserver(
+            forName: .openPetsBoxcatTelemetryRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.showBoxcatTelemetryPopup()
+            }
+        }
 
         play(.idle, loop: true, ttlSeconds: nil)
     }
@@ -777,6 +821,10 @@ private final class PetHostController {
             NotificationCenter.default.removeObserver(screenParametersObserver)
             self.screenParametersObserver = nil
         }
+        if let boxcatTelemetryRequestObserver {
+            NotificationCenter.default.removeObserver(boxcatTelemetryRequestObserver)
+            self.boxcatTelemetryRequestObserver = nil
+        }
         ttlWorkItem?.cancel()
         ttlWorkItem = nil
         cancelMessageWorkItems()
@@ -786,6 +834,8 @@ private final class PetHostController {
         removeSurfaceMouseTracking()
         surfacePanel.orderOut(nil)
         surfacePanel.close()
+        telemetryPanel.orderOut(nil)
+        telemetryPanel.close()
         messagePanel.orderOut(nil)
         messagePanel.close()
         window.orderOut(nil)
@@ -948,6 +998,91 @@ private final class PetHostController {
             windowOrigin: window.frame.origin,
             petFrame: petView.visibleSpriteFrame
         )
+    }
+
+    private func showBoxcatTelemetryPopup() {
+        let snapshot = loadBoxcatTelemetrySnapshot()
+        telemetryPanel.contentView = NSHostingView(
+            rootView: BoxcatTelemetryPopupView(
+                snapshot: snapshot,
+                onAction: { [weak self] action in
+                    Task { @MainActor in
+                        self?.runBoxcatTelemetryAction(action)
+                    }
+                }
+            )
+        )
+        positionBoxcatTelemetryPanel()
+        telemetryPanel.orderFrontRegardless()
+        play(.waving, loop: false, ttlSeconds: nil)
+    }
+
+    private func positionBoxcatTelemetryPanel() {
+        let size = telemetryPanel.frame.size.width > 0
+            ? telemetryPanel.frame.size
+            : CGSize(width: 500, height: 680)
+        let petFrame = currentPetScreenFrame()
+        let visibleFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? .zero
+        var origin = CGPoint(
+            x: petFrame.maxX - size.width,
+            y: petFrame.maxY + 16
+        )
+        if origin.y + size.height > visibleFrame.maxY {
+            origin.y = petFrame.minY - size.height - 16
+        }
+        origin.x = min(max(origin.x, visibleFrame.minX + 12), visibleFrame.maxX - size.width - 12)
+        origin.y = min(max(origin.y, visibleFrame.minY + 12), visibleFrame.maxY - size.height - 12)
+        telemetryPanel.setFrame(CGRect(origin: origin, size: size), display: false)
+    }
+
+    private func loadBoxcatTelemetrySnapshot() -> BoxcatTelemetrySnapshot {
+        guard let url = boxcatTelemetrySnapshotURL() else {
+            return .placeholder(summary: "Boxcat does not have a telemetry snapshot path yet.")
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            return try JSONDecoder().decode(BoxcatTelemetrySnapshot.self, from: data)
+        } catch {
+            return .placeholder(summary: "Could not read telemetry snapshot: \(error.localizedDescription)")
+        }
+    }
+
+    private func boxcatTelemetrySnapshotURL() -> URL? {
+        let rawPath = petManifest.telemetrySnapshotPath
+            ?? ProcessInfo.processInfo.environment["BOXCAT_TELEMETRY_SNAPSHOT"]
+        guard let rawPath = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty else {
+            return nil
+        }
+        if let url = URL(string: rawPath), url.scheme != nil {
+            return url
+        }
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded)
+    }
+
+    private func runBoxcatTelemetryAction(_ action: BoxcatTelemetryAction) {
+        guard let command = action.command, !command.isEmpty else { return }
+        let process = Process()
+        if command[0].hasPrefix("/") {
+            process.executableURL = URL(fileURLWithPath: command[0])
+            process.arguments = Array(command.dropFirst())
+        } else {
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = command
+        }
+        process.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                Task { @MainActor in
+                    self?.showBoxcatTelemetryPopup()
+                }
+            }
+        }
+        do {
+            try process.run()
+        } catch {
+            let failed = BoxcatTelemetrySnapshot.placeholder(summary: "Could not run \(action.label): \(error.localizedDescription)")
+            telemetryPanel.contentView = NSHostingView(rootView: BoxcatTelemetryPopupView(snapshot: failed, onAction: { _ in }))
+        }
     }
 
     private func setBubble(_ bubble: PetBubble, threadId: String, ttlSeconds: Double?) {
@@ -1587,8 +1722,16 @@ struct PetBubbleAction: Equatable {
     func open(source: String, using opener: OpenPetsActionURLOpener = OpenPetsActionURLOpener()) {
         let urlDescription = OpenPetsActionURLOpener.traceDescription(for: url)
         NSLog("%@", "OpenPets action URL click detected from \(source): label=\(label) url=\(urlDescription)" as NSString)
+        if url.scheme == "openpets", url.host == "boxcat-telemetry" || url.path == "/boxcat-telemetry" {
+            NotificationCenter.default.post(name: .openPetsBoxcatTelemetryRequested, object: nil)
+            return
+        }
         opener.open(url)
     }
+}
+
+private extension Notification.Name {
+    static let openPetsBoxcatTelemetryRequested = Notification.Name("OpenPetsBoxcatTelemetryRequested")
 }
 
 enum PetBubbleIndicator: Equatable {
@@ -1614,6 +1757,784 @@ func openPetsBubbleIndicator(forStatusKind kind: String) -> PetBubbleIndicator {
         .none
     default:
         .working
+    }
+}
+
+private struct BoxcatTelemetrySnapshot: Decodable {
+    var title: String?
+    var productTitle: String?
+    var subtitle: String?
+    var activePet: BoxcatTelemetryActivePet?
+    var availablePets: [BoxcatTelemetryPet]
+    var settings: BoxcatTelemetrySettings?
+    var generatedAt: String?
+    var summary: String?
+    var risk: String?
+    var monitoringWindow: BoxcatTelemetryMonitoringWindow?
+    var sourceHealth: BoxcatTelemetrySourceHealth?
+    var session: BoxcatTelemetryMonitoringWindow?
+    var currentRun: BoxcatTelemetryRun?
+    var efficiency: BoxcatTelemetryEfficiency?
+    var limits: BoxcatTelemetryLimits?
+    var trend: BoxcatTelemetryTrend?
+    var trendPoints: [BoxcatTelemetryTrendPoint]
+    var tokenDrains: [BoxcatTelemetryDrain]
+    var actions: [BoxcatTelemetryAction]
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case productTitle = "product_title"
+        case subtitle
+        case activePet = "active_pet"
+        case availablePets = "available_pets"
+        case settings
+        case generatedAt = "generated_at"
+        case summary
+        case risk
+        case monitoringWindow = "monitoring_window"
+        case sourceHealth = "source_health"
+        case session
+        case currentRun = "current_run"
+        case efficiency
+        case limits
+        case trend
+        case trendPoints = "trend_points"
+        case tokenDrains = "token_drains"
+        case actions
+    }
+
+    static func placeholder(summary: String) -> BoxcatTelemetrySnapshot {
+        BoxcatTelemetrySnapshot(
+            title: "TokenPet Telemetry",
+            productTitle: "TokenPet Telemetry",
+            subtitle: "Your TokenPet helps you stay ahead of token burn, OpenAI limits, and efficiency dips.",
+            activePet: BoxcatTelemetryActivePet(id: "boxcat", name: "Boxcat", source: "default", tagline: "Boxcat is on watch.", manifestPath: nil, petPath: nil, scale: nil),
+            availablePets: [],
+            settings: nil,
+            generatedAt: nil,
+            summary: summary,
+            risk: "unknown",
+            monitoringWindow: BoxcatTelemetryMonitoringWindow(
+                mode: "last_n_model_calls",
+                label: "No measured session yet",
+                scopeLabel: "No telemetry captured yet",
+                includesLabel: "0 model calls measured",
+                sourceLabel: "Waiting for CauseLog telemetry",
+                sourceType: "idle",
+                measuredCallsLabel: "0 LLM responses",
+                modelCallsMeasured: 0,
+                durationLabel: "Unavailable",
+                durationExplanation: "Start an instrumented run to measure session duration.",
+                burnRateLabel: "Unavailable",
+                burnRateExplanation: "No token run has been captured yet.",
+                debugSource: nil,
+                installHint: nil
+            ),
+            sourceHealth: nil,
+            session: nil,
+            currentRun: nil,
+            efficiency: BoxcatTelemetryEfficiency(
+                rating: "unknown",
+                ratingLabel: "Unknown",
+                summary: summary,
+                benchmarkLabel: "No benchmark yet",
+                comparedAgainst: "Nothing yet",
+                scoringBasis: "Start a run or import a trace before scoring efficiency.",
+                confidence: "low",
+                deltaTokens: nil,
+                deltaPercent: nil,
+                baselineStatus: nil,
+                trendDirection: nil
+            ),
+            limits: BoxcatTelemetryLimits(
+                status: "unavailable",
+                risk: "unknown",
+                riskLabel: "Unknown",
+                observedAt: nil,
+                buckets: [],
+                isStale: false
+            ),
+            trend: nil,
+            trendPoints: [],
+            tokenDrains: [],
+            actions: []
+        )
+    }
+}
+
+private struct BoxcatTelemetryActivePet: Decodable {
+    var id: String?
+    var name: String?
+    var source: String?
+    var tagline: String?
+    var manifestPath: String?
+    var petPath: String?
+    var scale: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case source
+        case tagline
+        case manifestPath = "manifest_path"
+        case petPath = "pet_path"
+        case scale
+    }
+}
+
+private struct BoxcatTelemetryPet: Decodable, Identifiable {
+    var id: String
+    var name: String?
+    var description: String?
+    var manifestPath: String?
+    var petPath: String?
+    var source: String?
+    var isActive: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case description
+        case manifestPath = "manifest_path"
+        case petPath = "pet_path"
+        case source
+        case isActive = "is_active"
+    }
+}
+
+private struct BoxcatTelemetrySettings: Decodable {
+    var activePetID: String?
+    var monitoringWindow: String?
+    var lastNCalls: Int?
+    var autoBaselinesEnabled: Bool?
+    var baselineStrategy: String?
+    var durationSource: String?
+    var openAILimitsEnabled: Bool?
+    var petScale: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case activePetID = "active_pet_id"
+        case monitoringWindow = "monitoring_window"
+        case lastNCalls = "last_n_calls"
+        case autoBaselinesEnabled = "auto_baselines_enabled"
+        case baselineStrategy = "baseline_strategy"
+        case durationSource = "duration_source"
+        case openAILimitsEnabled = "openai_limits_enabled"
+        case petScale = "pet_scale"
+    }
+}
+
+private struct BoxcatTelemetrySourceHealth: Decodable {
+    var sourceType: String?
+    var sourceLabel: String?
+    var durationStatus: String?
+    var burnRateStatus: String?
+    var installHint: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sourceType = "source_type"
+        case sourceLabel = "source_label"
+        case durationStatus = "duration_status"
+        case burnRateStatus = "burn_rate_status"
+        case installHint = "install_hint"
+    }
+}
+
+private struct BoxcatTelemetryMonitoringWindow: Decodable {
+    var mode: String?
+    var label: String?
+    var scopeLabel: String?
+    var includesLabel: String?
+    var sourceLabel: String?
+    var sourceType: String?
+    var measuredCallsLabel: String?
+    var modelCallsMeasured: Int?
+    var durationLabel: String?
+    var durationExplanation: String?
+    var burnRateLabel: String?
+    var burnRateExplanation: String?
+    var debugSource: String?
+    var installHint: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case label
+        case scopeLabel = "scope_label"
+        case includesLabel = "includes_label"
+        case sourceLabel = "source_label"
+        case sourceType = "source_type"
+        case measuredCallsLabel = "measured_calls_label"
+        case modelCallsMeasured = "model_calls_measured"
+        case durationLabel = "duration_label"
+        case durationExplanation = "duration_explanation"
+        case burnRateLabel = "burn_rate_label"
+        case burnRateExplanation = "burn_rate_explanation"
+        case debugSource = "debug_source"
+        case installHint = "install_hint"
+    }
+}
+
+private struct BoxcatTelemetryRun: Decodable {
+    var name: String?
+    var totalTokens: Int?
+    var inputTokens: Int?
+    var outputTokens: Int?
+    var eventCount: Int?
+    var elapsedLabel: String?
+    var burnRateTokensPerMinute: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case totalTokens = "total_tokens"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case eventCount = "event_count"
+        case elapsedLabel = "elapsed_label"
+        case burnRateTokensPerMinute = "burn_rate_tokens_per_minute"
+    }
+}
+
+private struct BoxcatTelemetryEfficiency: Decodable {
+    var rating: String?
+    var ratingLabel: String?
+    var summary: String?
+    var benchmarkLabel: String?
+    var comparedAgainst: String?
+    var scoringBasis: String?
+    var confidence: String?
+    var deltaTokens: Int?
+    var deltaPercent: Double?
+    var baselineStatus: String?
+    var trendDirection: String?
+
+    enum CodingKeys: String, CodingKey {
+        case rating
+        case ratingLabel = "rating_label"
+        case summary
+        case benchmarkLabel = "benchmark_label"
+        case comparedAgainst = "compared_against"
+        case scoringBasis = "scoring_basis"
+        case confidence
+        case deltaTokens = "delta_tokens"
+        case deltaPercent = "delta_percent"
+        case baselineStatus = "baseline_status"
+        case trendDirection = "trend_direction"
+    }
+}
+
+private struct BoxcatTelemetryLimits: Decodable {
+    var status: String?
+    var risk: String?
+    var riskLabel: String?
+    var explanation: String?
+    var observedAt: String?
+    var buckets: [BoxcatTelemetryLimitBucket]
+    var isStale: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case risk
+        case riskLabel = "risk_label"
+        case explanation
+        case observedAt = "observed_at"
+        case buckets
+        case isStale = "is_stale"
+    }
+}
+
+private struct BoxcatTelemetryLimitBucket: Decodable, Identifiable {
+    var id: String { label ?? kind ?? UUID().uuidString }
+    var kind: String?
+    var label: String?
+    var usedPercentage: Int?
+    var remainingPercentage: Int?
+    var resetAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case label
+        case usedPercentage = "used_percentage"
+        case remainingPercentage = "remaining_percentage"
+        case resetAt = "reset_at"
+    }
+}
+
+private struct BoxcatTelemetryTrend: Decodable {
+    var direction: String?
+    var summary: String?
+    var previousAverageTokens: Int?
+    var currentTokens: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case direction
+        case summary
+        case previousAverageTokens = "previous_average_tokens"
+        case currentTokens = "current_tokens"
+    }
+}
+
+private struct BoxcatTelemetryTrendPoint: Decodable, Identifiable {
+    var id: String { runID ?? timestamp ?? UUID().uuidString }
+    var runID: String?
+    var timestamp: String?
+    var totalTokens: Int?
+    var isCurrent: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case runID = "run_id"
+        case timestamp
+        case totalTokens = "total_tokens"
+        case isCurrent = "is_current"
+    }
+}
+
+private struct BoxcatTelemetryDrain: Decodable, Identifiable {
+    var id: String { eventID ?? label ?? UUID().uuidString }
+    var title: String?
+    var label: String?
+    var eventID: String?
+    var totalTokens: Int?
+    var inputTokens: Int?
+    var outputTokens: Int?
+    var cachedInputTokens: Int?
+    var tokenSplitLabel: String?
+    var likelyCause: String?
+    var attributionLabel: String?
+    var attributionReason: String?
+    var phase: String?
+    var commandSummary: String?
+    var nearestAgentMessage: String?
+    var toolCallCount: Int?
+    var toolOutputCount: Int?
+    var recommendedAction: String?
+    var confidence: String?
+    var sharePercent: Double?
+    var summary: String?
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case label
+        case eventID = "event_id"
+        case totalTokens = "total_tokens"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cachedInputTokens = "cached_input_tokens"
+        case tokenSplitLabel = "token_split_label"
+        case likelyCause = "likely_cause"
+        case attributionLabel = "attribution_label"
+        case attributionReason = "attribution_reason"
+        case phase
+        case commandSummary = "command_summary"
+        case nearestAgentMessage = "nearest_agent_message"
+        case toolCallCount = "tool_call_count"
+        case toolOutputCount = "tool_output_count"
+        case recommendedAction = "recommended_action"
+        case confidence
+        case sharePercent = "share_percent"
+        case summary
+    }
+}
+
+private struct BoxcatTelemetryAction: Decodable, Identifiable {
+    var id: String
+    var category: String?
+    var label: String
+    var detail: String?
+    var targetPetID: String?
+    var command: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case category
+        case label
+        case detail
+        case targetPetID = "target_pet_id"
+        case command
+    }
+}
+
+private struct BoxcatTelemetryPopupView: View {
+    let snapshot: BoxcatTelemetrySnapshot
+    let onAction: (BoxcatTelemetryAction) -> Void
+
+    var body: some View {
+        TabView {
+            ScrollView {
+                overviewContent
+                    .padding(18)
+            }
+            .tabItem { Text("Overview") }
+
+            ScrollView {
+                settingsContent
+                    .padding(18)
+            }
+            .tabItem { Text("Settings") }
+        }
+        .frame(width: 500, height: 680)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 1.0, green: 0.97, blue: 0.88),
+                    Color(red: 0.91, green: 0.98, blue: 0.96),
+                    Color(red: 0.90, green: 0.96, blue: 1.0)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+    }
+
+    private var overviewContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            header
+
+            HStack(spacing: 10) {
+                metricCard("Run tokens", formatted(snapshot.currentRun?.totalTokens), monitoredWindow.label ?? "Monitored window")
+                metricCard("Efficiency", snapshot.efficiency?.ratingLabel ?? "Unknown", efficiencyCardDetail)
+                metricCard("Limit", snapshot.limits?.riskLabel ?? "Unknown", limitCardDetail)
+            }
+
+            if !snapshot.trendPoints.isEmpty {
+                section("Usage trend") {
+                    TokenTrendSparkline(points: snapshot.trendPoints)
+                        .frame(height: 76)
+                    row("Trend", snapshot.trend?.summary ?? "No trend yet")
+                }
+            }
+
+            section("Monitoring window") {
+                row("Watching", monitoredWindow.label ?? "Unknown")
+                row("Scope", monitoredWindow.scopeLabel ?? "Unknown")
+                row("Model calls measured", monitoredWindow.measuredCallsLabel ?? formatted(snapshot.currentRun?.eventCount))
+                row("Source", monitoredWindow.sourceLabel ?? sourceLabel)
+                row("Duration", monitoredWindow.durationLabel ?? "unknown")
+                note(monitoredWindow.durationExplanation)
+                row("Burn rate", monitoredWindow.burnRateLabel ?? burnRateText(snapshot.currentRun?.burnRateTokensPerMinute))
+                note(monitoredWindow.burnRateExplanation)
+                note(monitoredWindow.installHint)
+            }
+
+            section("OpenAI limits") {
+                row("Status", limitStatus)
+                ForEach(snapshot.limits?.buckets ?? []) { bucket in
+                    row("\(bucket.label ?? bucket.kind ?? "window") used", percent(bucket.usedPercentage))
+                    row("\(bucket.label ?? bucket.kind ?? "window") remaining", percent(bucket.remainingPercentage))
+                }
+                row("Last checked", snapshot.limits?.observedAt ?? "unknown")
+                note(snapshot.limits?.explanation)
+            }
+
+            section("Efficiency") {
+                row("Rating", snapshot.efficiency?.ratingLabel ?? "Unknown")
+                row("Compared against", snapshot.efficiency?.comparedAgainst ?? "Nothing comparable yet")
+                row("Scoring basis", snapshot.efficiency?.scoringBasis ?? "No scoring basis yet")
+                row("Confidence", snapshot.efficiency?.confidence ?? "unknown")
+            }
+
+            section("Why tokens burned") {
+                if snapshot.tokenDrains.isEmpty {
+                    row("Top drain", "No token drain yet")
+                } else {
+                    ForEach(Array(snapshot.tokenDrains.prefix(3))) { drain in
+                        drainCard(drain)
+                    }
+                }
+            }
+
+            Text("Generated \(snapshot.generatedAt ?? "unknown")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var settingsContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            header
+
+            section("TokenPet") {
+                row("Active pet", snapshot.activePet?.name ?? "Your TokenPet")
+                row("Scale", snapshot.settings?.petScale.map { String(format: "%.2f", $0) } ?? "default")
+                if snapshot.availablePets.isEmpty {
+                    row("Installed pets", "None found")
+                } else {
+                    ForEach(snapshot.availablePets) { pet in
+                        petRow(pet)
+                    }
+                }
+            }
+
+            section("Monitoring") {
+                row("Window", monitoredWindow.label ?? "Unknown")
+                row("Mode", snapshot.settings?.monitoringWindow ?? monitoredWindow.mode ?? "unknown")
+                row("Last N calls", formatted(snapshot.settings?.lastNCalls))
+                row("Automatic baselines", yesNo(snapshot.settings?.autoBaselinesEnabled))
+                row("Benchmark strategy", friendlySetting(snapshot.settings?.baselineStrategy))
+            }
+
+            section("Telemetry source") {
+                row("Usage source", sourceLabel)
+                row("Duration", friendlySetting(snapshot.sourceHealth?.durationStatus))
+                row("Burn rate", friendlySetting(snapshot.sourceHealth?.burnRateStatus))
+                row("OpenAI limits", yesNo(snapshot.settings?.openAILimitsEnabled))
+                note(snapshot.sourceHealth?.installHint)
+            }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(snapshot.productTitle ?? snapshot.title ?? "TokenPet Telemetry")
+                .font(.system(size: 30, weight: .black, design: .rounded))
+            Text(snapshot.subtitle ?? "Your TokenPet helps you stay ahead of token burn, OpenAI limits, and efficiency dips.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Text("Your TokenPet is \(snapshot.activePet?.name ?? "ready"). \(snapshot.activePet?.tagline ?? "Keeping watch.")")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color(red: 0.26, green: 0.43, blue: 0.58))
+        }
+    }
+
+    private var monitoredWindow: BoxcatTelemetryMonitoringWindow {
+        snapshot.monitoringWindow ?? snapshot.session ?? BoxcatTelemetryMonitoringWindow(
+            mode: nil,
+            label: "No measured window yet",
+            scopeLabel: nil,
+            includesLabel: nil,
+            sourceLabel: nil,
+            sourceType: nil,
+            measuredCallsLabel: nil,
+            modelCallsMeasured: nil,
+            durationLabel: nil,
+            durationExplanation: nil,
+            burnRateLabel: nil,
+            burnRateExplanation: nil,
+            debugSource: nil,
+            installHint: nil
+        )
+    }
+
+    private var limitStatus: String {
+        var value = snapshot.limits?.status ?? "unknown"
+        if snapshot.limits?.isStale == true {
+            value += " (stale)"
+        }
+        return value
+    }
+
+    private var sourceLabel: String {
+        snapshot.sourceHealth?.sourceLabel ?? monitoredWindow.sourceLabel ?? "Unknown"
+    }
+
+    private var efficiencyCardDetail: String {
+        snapshot.efficiency?.benchmarkLabel ?? "No benchmark yet"
+    }
+
+    private var limitCardDetail: String {
+        guard let buckets = snapshot.limits?.buckets, !buckets.isEmpty else {
+            return snapshot.limits?.status ?? "Not checked"
+        }
+        if let primary = buckets.first(where: { ($0.label ?? "").lowercased() == "5h" }) {
+            return "\(percent(primary.remainingPercentage)) left in 5h"
+        }
+        return snapshot.limits?.explanation ?? "OpenAI limit window"
+    }
+
+    private var petActions: [BoxcatTelemetryAction] {
+        snapshot.actions.filter { $0.category == "pet" }
+    }
+
+    private func petRow(_ pet: BoxcatTelemetryPet) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(pet.name ?? pet.id)
+                    .font(.callout.weight(.semibold))
+                Text((pet.isActive == true) ? "On watch now" : "Available TokenPet")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 10)
+            if pet.isActive == true {
+                Text("Active")
+                    .font(.caption.weight(.heavy))
+                    .foregroundStyle(Color(red: 0.26, green: 0.43, blue: 0.58))
+            } else if let action = petActions.first(where: { $0.targetPetID == pet.id }) {
+                Button(action.label) {
+                    onAction(action)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.vertical, 7)
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.caption.weight(.heavy))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                content()
+            }
+            .padding(12)
+            .background(.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+    }
+
+    private func metricCard(_ label: String, _ value: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label.uppercased())
+                .font(.caption2.weight(.heavy))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 18, weight: .black, design: .rounded))
+                .lineLimit(2)
+                .minimumScaleFactor(0.72)
+            Text(detail)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.white.opacity(0.78), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value)
+                .fontWeight(.semibold)
+                .multilineTextAlignment(.trailing)
+        }
+        .font(.callout)
+        .padding(.vertical, 6)
+    }
+
+    private func note(_ value: String?) -> some View {
+        Group {
+            if let value, !value.isEmpty {
+                Text(value)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 5)
+            }
+        }
+    }
+
+    private func drainCard(_ drain: BoxcatTelemetryDrain) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(drain.title ?? drain.label ?? "Unattributed response")
+                    .font(.callout.weight(.bold))
+                Spacer(minLength: 10)
+                Text("\(formatted(drain.totalTokens)) tokens")
+                    .font(.callout.weight(.heavy))
+            }
+            Text(drain.tokenSplitLabel ?? "\(formatted(drain.inputTokens)) input / \(formatted(drain.outputTokens)) output")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color(red: 0.26, green: 0.43, blue: 0.58))
+            Text(drain.likelyCause ?? "Likely cause unavailable.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let commandSummary = drain.commandSummary, !commandSummary.isEmpty {
+                Text("Commands: \(commandSummary)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let nearest = drain.nearestAgentMessage, !nearest.isEmpty {
+                Text("Nearby Codex note: \(nearest)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let phase = drain.phase {
+                Text("Phase: \(friendlySetting(phase))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(drain.attributionLabel ?? "Attribution unavailable")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let confidence = drain.confidence {
+                Text("Confidence: \(friendlySetting(confidence))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(drain.recommendedAction ?? "Compare against a baseline and watch for repeats.")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.58), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.vertical, 4)
+    }
+
+    private func formatted(_ value: Int?) -> String {
+        guard let value else { return "0" }
+        return NumberFormatter.localizedString(from: NSNumber(value: value), number: .decimal)
+    }
+
+    private func percent(_ value: Int?) -> String {
+        guard let value else { return "-" }
+        return "\(value)%"
+    }
+
+    private func burnRateText(_ value: Int?) -> String {
+        guard let value else { return "unknown" }
+        return "\(formatted(value)) / min"
+    }
+
+    private func yesNo(_ value: Bool?) -> String {
+        guard let value else { return "unknown" }
+        return value ? "On" : "Off"
+    }
+
+    private func friendlySetting(_ value: String?) -> String {
+        guard let value, !value.isEmpty else { return "unknown" }
+        return value
+            .replacingOccurrences(of: "_", with: " ")
+            .split(separator: " ")
+            .map { word in word.prefix(1).uppercased() + String(word.dropFirst()) }
+            .joined(separator: " ")
+    }
+}
+
+private struct TokenTrendSparkline: View {
+    let points: [BoxcatTelemetryTrendPoint]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Canvas { context, size in
+                let values = points.compactMap { $0.totalTokens }
+                guard values.count >= 2, let minValue = values.min(), let maxValue = values.max() else { return }
+                let span = max(Double(maxValue - minValue), 1)
+                var path = Path()
+                for (index, value) in values.enumerated() {
+                    let x = size.width * CGFloat(index) / CGFloat(max(values.count - 1, 1))
+                    let normalized = (Double(value - minValue) / span)
+                    let y = size.height - (size.height * CGFloat(normalized))
+                    let point = CGPoint(x: x, y: y)
+                    if index == 0 {
+                        path.move(to: point)
+                    } else {
+                        path.addLine(to: point)
+                    }
+                }
+                context.stroke(path, with: .color(Color(red: 0.26, green: 0.43, blue: 0.58)), lineWidth: 3)
+            }
+            .frame(height: 52)
+            HStack {
+                Text("Lower is better")
+                Spacer()
+                Text("\(points.count) measured runs")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.58), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 
@@ -3360,7 +4281,7 @@ private struct OpenPetsDismissibleBubbleView: View {
         OpenPetsBubbleContentView(
             bubble: message.bubble,
             messageAreaHeight: messageAreaHeight,
-            showsAction: isHovered
+            showsAction: isHovered || message.bubble.action != nil
         )
             .overlay(alignment: .topLeading) {
                 if isHovered {
